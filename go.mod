@@ -1,6 +1,6 @@
 module github.com/npillmayer/cords
 
-go 1.25.6
+go 1.27.4
 
 replace github.com/npillmayer/uax => /Users/npi/prg/go/uax
 
@@ -23,3 +23,5 @@ require (
 	golang.org/x/sys v0.0.0-20210423082822-04245dca01da // indirect
 	golang.org/x/text v0.3.6 // indirect
 )
+
+replace github.com/npillmayer/schuko => ../schuko
