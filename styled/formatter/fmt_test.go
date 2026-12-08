@@ -75,7 +75,6 @@ func TestConsoleFixedWidth(t *testing.T) {
 		{"wide line", 80, source + "<nl>\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Output consumes the paragraph via WrapAt, so each case needs a fresh one.
 			text := styled.TextFromString(source)
 			para, err := styled.ParagraphFromText(&text, 0, text.Raw().Len(), bidi.LeftToRight, nil)
 			if err != nil {

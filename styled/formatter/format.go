@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/npillmayer/cords/styled"
 	"github.com/npillmayer/uax/bidi"
@@ -45,42 +46,55 @@ const (
 	ReorderGraphemes                    // formatter relies on application for reordering
 )
 
-// Output formats a paragraph of style text using a given formatter.
+// Output formats the remaining text of a styled paragraph without consuming it.
+// Repeated calls may use different widths without reconstructing the paragraph.
+// Mandatory line breaks and bidi scope boundaries always end a line. Separator
+// bytes are not sent to StyledText; Newline is called once per selected line.
+// Consecutive separators preserve empty lines. A trailing separator terminates
+// its line but does not create an additional empty line. Empty input has no lines.
 //
-// Neither of the arguments may be nil. However, it is safe to have config.Context
-// set to nil. In this case, uax11.LatinContext is used.
+// None of the arguments may be nil, and config.LineWidth must be positive.
+// A nil config.Context uses uax11.LatinContext without changing config.
 func Output(para *styled.Paragraph, out io.Writer, config *Config, format Format) error {
-	//
-	if para == nil || config == nil || format == nil {
+	if para == nil || out == nil || config == nil || format == nil {
 		return errors.New("illegal argument: nil")
-	} else if config.Context == nil {
-		config.Context = uax11.LatinContext
 	}
-	breaks := firstFit(para, config.LineWidth, config.Context)
+	if para.BidiAnalysis() == nil || config.LineWidth <= 0 {
+		return errors.New("illegal argument: uninitialized paragraph or nonpositive line width")
+	}
+	context := config.Context
+	if context == nil {
+		context = uax11.LatinContext
+	}
+	lines, err := firstFit(para, config.LineWidth, context)
+	if err != nil {
+		return err
+	}
 	format.Preamble(out)
-	for i, pos := range breaks {
-		line, bidiRuns, err := para.WrapAt(pos)
+	for i, span := range lines {
+		line, bidiRuns, err := para.Line(span.from, span.to)
 		if err != nil {
-			tracer().Errorf("error Paragraph.WrapAt = %v", err)
+			tracer().Errorf("error Paragraph.Line = %v", err)
 			return err
 		}
 		tracer().Infof("[%3d] \"%s\"", i, line.Raw())
 		tracer().Infof("    with styles    = %v", line.StyleRuns())
 		tracer().Infof("    with bidi runs = %v", bidiRuns)
-		// iter := itemized.IterateText(line)
-		// for iter.Next() {
-		// 	text, style, from, to := iter.Style()
-		// 	T().Infof("%v: %d…%d = %s", style, from, to, text)
-		// }
 		for _, run := range bidiRuns.Runs {
 			if run.Dir == bidi.RightToLeft {
-				format.RTL(out) // TODO probably have to reverse graphemes
+				format.RTL(out)
 			} else {
 				format.LTR(out)
 			}
 			segit := run.SegmentIterator(run.IsOpposite(bidi.LeftToRight))
 			for segit.Next() {
 				dir, from, to := segit.Segment()
+				// Line ordering is line-local. Unlike bidi-class B separators,
+				// UAX#14-only terminators (e.g. U+2028) can still occur in runs.
+				to = min(to, span.contentTo-span.from)
+				if from >= to {
+					continue
+				}
 				tracer().Infof("segment (%v): %d…%d", dir, from, to)
 				section, err := line.Section(from, to)
 				if err != nil {
@@ -95,9 +109,14 @@ func Output(para *styled.Paragraph, out io.Writer, config *Config, format Format
 					from := styleRun.Position
 					to := from + styleRun.Length
 					tracer().Debugf("%v: %d…%d = \"%s\"", styleRun.Style, from, to, text)
-					s := string(text)
+					// An unmatched isolate can still be included in a visual
+					// segment by bidi; never hand its control bytes to a device.
+					s := withoutIsolateControls(string(text))
+					if s == "" {
+						continue
+					}
 					if run.IsOpposite(bidi.LeftToRight) {
-						s = reorder(string(text), format.NeedsReordering())
+						s = reorder(s, format.NeedsReordering())
 					}
 					format.StyledText(s, styleRun.Style, out)
 				}
@@ -111,59 +130,106 @@ func Output(para *styled.Paragraph, out io.Writer, config *Config, format Format
 }
 
 // --- Line breaking ---------------------------------------------------------
-/*
-We do just a simplistics kind of line breaking, using a first fit algorithm.
-It does not squash whitespace and simply consideres breaks where UAX#14
-recommends.
+// A formattedLine uses original-paragraph byte offsets. [contentTo,to) is the
+// optional terminator: retained for bidi line extraction, omitted from output.
+type formattedLine struct {
+	from, contentTo, to uint64
+}
 
-From Wikipedia:
-
-	1. |  SpaceLeft := LineWidth
-	2. |  for each Word in Text
-	3. |      if (Width(Word) + SpaceWidth) > SpaceLeft
-	4. |           insert line break before Word in Text
-	5. |           SpaceLeft := LineWidth - Width(Word)
-	6. |      else
-	7. |           SpaceLeft := SpaceLeft - (Width(Word) + SpaceWidth)
-*/
-func firstFit(para *styled.Paragraph, linewidth int, context *uax11.Context) []uint64 {
-	//
-	linewrap := uax14.NewLineWrap()
-	segmenter := segment.NewSegmenter(linewrap)
-	spaceleft := linewidth
-	segmenter.Init(bufio.NewReader(para.Reader()))
-	breaks := make([]uint64, 0, 20)
-	prevpos := 0
-	linestart := true
-	for segmenter.Next() {
-		//T().Infof("----------- seg break -------------")
-		//p1, _ := segmenter.Penalties()
-		frag := string(segmenter.Bytes())
-		gstr := grapheme.StringFromString(frag)
-		fraglen := uax11.StringWidth(gstr, context)
-		//T().Infof("next segment (p=%d): %s   (len=%d|%d)", p1, gstr, fraglen, spaceleft)
-		if fraglen >= spaceleft {
-			if linestart { // fragment is too long for a line
-				pos := prevpos + len(frag)
-				breaks = append(breaks, uint64(pos))
-				tracer().Debugf("line break @ %d", prevpos)
-				spaceleft = linewidth
-			} else { // fragment overshoots line
-				breaks = append(breaks, uint64(prevpos))
-				tracer().Debugf("line break @ %d", prevpos)
-				spaceleft = linewidth - fraglen
+// firstFit preserves whitespace and only soft-wraps at UAX#14 opportunities.
+// An unbreakable fragment wider than linewidth stays intact on its own line.
+// Each bidi scope is processed separately, including separators that are not
+// UAX#14 hard breaks. No selected interval can cross a bidi scope boundary.
+func firstFit(para *styled.Paragraph, linewidth int, context *uax11.Context) ([]formattedLine, error) {
+	analysis, raw := para.BidiAnalysis(), para.Raw()
+	base := analysis.Len() - raw.Len() // WrapAt may have consumed an initial prefix.
+	var lines []formattedLine
+	appendScope := func(from, contentTo, to uint64) error {
+		segmenter := segment.NewSegmenter(uax14.NewLineWrap())
+		segmenter.Init(bufio.NewReader(raw.BoundedReader(from-base, contentTo-base)))
+		start, pos, width := from, from, 0
+		for segmenter.Next() {
+			frag := string(segmenter.Bytes())
+			content := withoutHardBreak(frag)
+			fragwidth := fragmentWidth(content, context)
+			if width > 0 && fragwidth > 0 && width+fragwidth > linewidth {
+				lines = append(lines, formattedLine{start, pos, pos})
+				start, width = pos, 0
 			}
-		} else { // no break, just append the fragment to the current line
-			spaceleft -= fraglen
-			linestart = false
+			width += fragwidth
+			pos += uint64(len(frag))
+			if len(content) < len(frag) {
+				end := pos - uint64(len(frag)-len(content))
+				lines = append(lines, formattedLine{start, end, pos})
+				start, width = pos, 0
+			}
 		}
-		prevpos += len(frag)
+		if err := segmenter.Err(); err != nil {
+			return err
+		}
+		if start < to {
+			lines = append(lines, formattedLine{start, contentTo, to})
+		}
+		return nil
 	}
-	if spaceleft < linewidth { // we have a partial line to consume
-		breaks = append(breaks, para.Raw().Len())
-		tracer().Debugf("line break @ %d", para.Raw().Len())
+	from := base
+	for sep := range analysis.Separators() {
+		if sep.To <= base {
+			continue
+		}
+		if err := appendScope(from, sep.From, sep.To); err != nil {
+			return nil, err
+		}
+		from = sep.To
 	}
-	return breaks
+	if from < analysis.Len() {
+		if err := appendScope(from, analysis.Len(), analysis.Len()); err != nil {
+			return nil, err
+		}
+	}
+	return lines, nil
+}
+
+// Penalties from UAX#14 rules are aggregated, so even a mandatory break need
+// not equal PenaltyForMustBreak. Recognize the terminating character instead.
+// NewLineWrap has initialized the class tables before this helper is called.
+func withoutHardBreak(frag string) string {
+	r, size := utf8.DecodeLastRuneInString(frag)
+	switch uax14.ClassForRune(r) {
+	case uax14.BKClass, uax14.NLClass, uax14.CRClass, uax14.LFClass:
+		content := frag[:len(frag)-size]
+		if r == '\n' {
+			content = strings.TrimSuffix(content, "\r")
+		}
+		return content
+	}
+	return frag
+}
+
+func fragmentWidth(text string, context *uax11.Context) int {
+	if text == "" {
+		return 0
+	}
+	graphemes := grapheme.StringFromString(text)
+	width := 0
+	for i := 0; i < graphemes.Len(); i++ {
+		g := graphemes.Nth(i)
+		r, _ := utf8.DecodeRuneInString(g)
+		// Isolate controls participate in bidi resolution but have no glyphs.
+		if r < '\u2066' || r > '\u2069' {
+			width += uax11.Width([]byte(g), context)
+		}
+	}
+	return width
+}
+
+func withoutIsolateControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '\u2066' && r <= '\u2069' {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 // ---------------------------------------------------------------------------

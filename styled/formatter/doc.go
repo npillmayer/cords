@@ -53,13 +53,20 @@ it often difficult to pinpoint an error.
 
 Clients select an instance of type formatter.Format and possibly configure it
 to their needs. As soon as a piece of styled text is to be output, it has to
-be broken up into paragraphs. This is due to the fact that the Unicode Bidi
-Algorithm works on paragraphs. Breaking up into paragraphs may be done by the
-client explicitely, or a formatter may be able to do the paragraph-splitting itself.
+be broken up into layout paragraphs by the client. A layout paragraph may
+contain preserved newlines: bidi analysis resolves their scopes independently,
+and the formatter never selects a line crossing a scope boundary.
+
+Output formats the paragraph's remaining text without consuming it. Repeated
+calls can use different positive line widths. UAX#14 hard breaks and bidi scope
+boundaries always end a line. Consecutive separators preserve empty lines;
+a trailing separator terminates its line without adding another empty line.
+Empty input produces no lines. Source separator bytes are not output as styled
+text: the driver receives one Newline call per selected line.
 
 	text := styled.TextFromString("The quick brown fox jumps over the כלב עצלן!")
-	text.Style(inline.BoldStyle, 4, 9)  // want 'quick' in boldface
-	para, _ := styled.ParagraphFromText(text, 0, text.Raw().Len(), bidi.LeftToRight, nil)
+	text, _ = text.Style(inline.BoldStyle, 4, 9)  // want 'quick' in boldface
+	para, _ := styled.ParagraphFromText(&text, 0, text.Raw().Len(), bidi.LeftToRight, nil)
 
 	console := NewLocalConsoleFormat()
 	console.Print(para, nil)

@@ -52,8 +52,8 @@ formatter expects its returned ordering to use line-local offsets. This differs
 from `Analysis.Line`, whose positions stay relative to the original paragraph.
 That wrapping path did not apply UAX#9 L1 resets.
 
-The formatter's `firstFit` uses fragment widths but ignores mandatory-break
-penalties. A probe with `A\n\nB` at width 80 selected one wrapped line containing
+Before PR 4, the formatter's `firstFit` used fragment widths but ignored mandatory
+breaks. A probe with `A\n\nB` at width 80 selected one wrapped line containing
 all four bytes. `Analysis.Line(0, 4)` rejects this interval because it crosses a
 scope boundary at byte 2. A correct layout must preserve the intervening empty
 line while excluding separator bytes from shaped output.
@@ -167,9 +167,9 @@ and reordering while excluding them from run lengths and emitted intervals.
 The companion tests update old control-inclusive run counts and explicitly
 check omission, complete visible-byte coverage, and run lengths after L1.
 
-The formatter's mandatory-break selection remains PR 4 work. Until then, a
-formatter request spanning preserved newlines will fail validation rather than
-silently reorder several scopes as one line.
+After PR 3, formatter requests spanning preserved newlines failed validation
+rather than silently reordering several scopes as one line. PR 4 supplies the
+scope-aware line selection described below.
 
 ### PR 4: Formatter integration
 
@@ -178,6 +178,45 @@ boundaries. Retain consecutive separators as empty lines, and avoid outputting
 separator bytes again as ordinary text. Adapt source slicing to the line API's
 coordinate contract. Decide explicitly whether a trailing separator creates an
 extra layout line; bidi analysis does not make that decision.
+
+Implemented in PR 4:
+
+- `formatter.Output` uses nonmutating `Paragraph.Line` rather than `WrapAt`.
+  It formats the current remainder and leaves text, styles, and analysis intact.
+  Repeated calls can try different widths without reconstructing the paragraph
+  or querying its bidi markup again. This changes the old consuming behavior.
+- The first-fit breaker processes each interval ending at
+  `BidiAnalysis().Separators()` separately. It appends that scope's separator to
+  the last selected line, including separator-only scopes. This also enforces
+  boundaries such as U+001C, which is bidi class B but not a UAX#14 hard break.
+- UAX#14 supplies soft-break opportunities within each scope. Its hard-break
+  classes BK, NL, CR, and LF force line endings regardless of available width.
+  The breaker recognizes terminator characters rather than comparing penalties
+  to `PenaltyForMustBreak`: rule penalties are aggregated, so even mandatory
+  boundaries can have a different numeric penalty. This includes U+2028,
+  vertical tab, and form feed, which need not end a bidi scope.
+- Selected line records retain separate content and terminator endpoints in
+  original-paragraph coordinates. The starting offset of a remaining paragraph
+  is `BidiAnalysis().Len() - Raw().Len()`; `Paragraph.Offset` is not included.
+  Extraction includes the terminator for bidi processing, then emitted visual
+  intervals are clipped to the line-local content endpoint. Terminator bytes
+  never reach `Format.StyledText`; `Format.Newline` is called once per line.
+- Isolate controls have zero measured width and are excluded from emitted text.
+  The latter is a defensive safeguard: the current sibling bidi implementation
+  can still include an unmatched isolate opener in a visual segment when the
+  isolate ends at a scope boundary. This PR does not change `uax`.
+- Exact fits stay on their line. Unbreakable fragments wider than the target
+  remain intact rather than generating duplicate or phantom lines. Whitespace
+  is preserved, not collapsed or trimmed. Nonpositive line widths and nil or
+  uninitialized arguments return an error; segmentation errors are propagated
+  before calling the format driver. A nil language context uses the Latin
+  default without assigning to the caller's configuration.
+
+Line policy is explicit: `A\n\nB` emits three lines (`A`, empty, `B`), `A\n`
+emits one, and `\n\n` emits two empty lines. CRLF counts as one separator.
+A trailing separator never adds a further empty line, and empty or fully
+consumed input produces no lines. Preamble and postamble are still emitted for
+empty input. The same policy applies to UAX#14-only hard terminators.
 
 ## Coordinate and Markup Contract (PR 1)
 
@@ -235,5 +274,9 @@ retained readers, snapshots across styling and wrapping, and remaining-text
 coordinates after scope boundaries. PR 3 covers independent and repeated line
 extraction, styles and coordinates after consuming text, empty/separator-only
 lines, L1 for nested isolates, trailing whitespace and internal tabs, atomic
-failure, and lazy legacy resolution. Formatter mandatory-break behavior remains
-PR 4 work.
+failure, and lazy legacy resolution. PR 4 covers mandatory bidi and UAX#14-only
+breaks, CRLF and mixed/consecutive/trailing terminators, exact-fit and oversized
+fragments, nested isolates across soft wraps, scope-local RTL/numeric ordering,
+L1 at hard breaks, multibyte and nonzero source/remainder offsets, retained
+styles, omitted controls, repeated formatting at different widths, stable
+markup queries, and invalid formatter arguments.
