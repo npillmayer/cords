@@ -30,6 +30,12 @@ func ParagraphsInRange(text Text, from, to uint64, policy ParagraphPolicy) ([]Pa
 }
 
 // ParagraphsFromText discovers paragraph spans and constructs paragraph objects.
+// Markup positions are byte offsets in the complete source text, unlike the
+// paragraph-relative callback accepted by ParagraphFromText. Each paragraph's
+// analysis uses local positions; add its Offset to recover source positions.
+// The callback must give stable results for repeated queries. It must supply
+// opening markup at each paragraph or internal bidi scope start if an external
+// isolate continues there; discovery does not reconstruct enclosing markup.
 func ParagraphsFromText(text *Text, policy ParagraphPolicy, embBidi bidi.Direction,
 	m bidi.OutOfLineBidiMarkup) ([]*Paragraph, error) {
 	if text == nil {
@@ -38,7 +44,11 @@ func ParagraphsFromText(text *Text, policy ParagraphPolicy, embBidi bidi.Directi
 	spans := FindParagraphSpans(*text, policy)
 	paragraphs := make([]*Paragraph, 0, len(spans))
 	for _, sp := range spans {
-		para, err := ParagraphFromText(text, sp.From, sp.To, embBidi, m)
+		var localMarkup bidi.OutOfLineBidiMarkup
+		if m != nil {
+			localMarkup = func(at uint64) int { return m(sp.From + at) }
+		}
+		para, err := ParagraphFromText(text, sp.From, sp.To, embBidi, localMarkup)
 		if err != nil {
 			return nil, err
 		}
