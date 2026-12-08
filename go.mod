@@ -7,7 +7,7 @@ replace github.com/npillmayer/uax => /Users/npi/prg/go/uax
 require (
 	github.com/fatih/color v1.10.0
 	github.com/npillmayer/schuko v0.2.0-alpha.3.0.20211209143531-2d524c4964ff
-	github.com/npillmayer/uax v0.3.0-alpha1
+	github.com/npillmayer/uax v0.3.0-alpha1.0.20261208153712-7a046efcdcb2
 	golang.org/x/net v0.0.0-20210428140749-89ef3d95e781
 	golang.org/x/term v0.0.0-20210220032956-6a3ed077a48d
 )
