@@ -1,9 +1,19 @@
 /*
-Package styled makes styled text.
+Package styled provides persistent UTF-8 text with style ranges, paragraph
+discovery, and bidirectional text analysis.
 
-# Status
+Build or edit a Text, then use ParagraphFromText to prepare a fixed text snapshot
+for layout. Paragraph.BidiAnalysis exposes independently resolved bidi scopes;
+Paragraph.BidiStyleRanges combines their logical shaping intervals with styles.
+Paragraph.Line extracts a chosen line without consuming the paragraph, applies
+line-specific bidi rules, and returns styled text and a visual ordering in
+line-local byte coordinates.
 
-Work in progress.
+Ranges use half-open UTF-8 byte coordinates. Paragraph analysis and Line inputs
+refer to the original paragraph; add Paragraph.Offset for enclosing-source
+positions. Line results are line-local. WrapAt consumes text, so Raw and style
+iterators subsequently describe only the remaining paragraph. BidiLevels is a
+deprecated flattened compatibility view, not the scope-aware analysis.
 
 _________________________________________________________________________
 

@@ -1,53 +1,94 @@
 # Cords
-Cords of text as a versatile string enhancement
 
-## Status
+`github.com/npillmayer/cords` provides persistent UTF-8 text: a cord can be split,
+joined, or edited without changing earlier values. Use it when clients need
+text snapshots, incremental construction, or substring operations without
+materializing the entire document as a Go string.
 
-Work in progress, please be patient!
+## Edit text
 
-----------
+```go
+package main
 
-From a paper by Hans-J. Boehm, Russ Atkinson and Michael Plass, 1995:
+import (
+    "fmt"
 
-### What's wrong with Strings?
+    "github.com/npillmayer/cords"
+)
 
-Programming languages such as C and traditional Pascal provide a built-in notion
-of strings as essentially fixed length arrays of characters. The language itself provides
-the array primitives for accessing such strings, plus often a collection of library
-routines for higher level operations such as string concatenation. Thus the implementation
-is essentially constrained to represent strings as contiguous arrays of characters,
-with or without additional space for a length, expansion room, etc. […] We desire the following 
-characteristics:
+func main() {
+    original := cords.FromString("Hello world")
+    edited, err := cords.Insert(original, cords.FromString(","), 5)
+    if err != nil {
+        panic(err)
+    }
+    word, err := cords.Substr(edited, 7, 5) // Start byte and byte length.
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(original.String()) // Hello world
+    fmt.Println(edited.String())   // Hello, world
+    fmt.Println(word.String())     // world
+}
+```
 
-  1. Immutable strings, i.e. strings that cannot be modified in place, should be well
-  supported. A procedure should be able to operate on a string it was passed
-  without danger of accidentally modifying the caller’s data structures. This
-  becomes particularly important in the presence of concurrency, where in-place
-  updates to strings would often have to be properly synchronized. […]
-  2. Commonly occurring operations on strings should be efficient. In particular (non-destructive) 
-  concatenation of strings and non-destructive substring operations should be fast, 
-  and should not require excessive amounts of space.
-  3. Common string operations should scale to long strings. There should be no practical bound 
-  on the length of strings. Performance should remain acceptable for long strings. […]
-  4. It should be as easy as possible to treat some other representation of 
-  ‘sequenceof character’ (e.g. a file) as a string. Functions on strings should be maximally reusable.
+`Concat`, `Insert`, `Split`, `Cut`, and `Substr` return new cords; keep their
+results. `Cut(c,start,length)` returns both the remaining cord and the removed
+section. A zero-value `Cord` is empty.
 
-Strings represented as contiguous arrays of characters, as in C or Pascal, violate most of these.
+Positions and lengths are **UTF-8 byte counts**. Edits must not split a rune;
+invalid boundaries and out-of-range positions return errors. `Len()` counts
+bytes, `CharCount()` counts Unicode scalar values, and `LineCount()` counts LF
+characters, not visual lines. Rune counts are not grapheme or display widths.
+For rune-based navigation use `NewCharCursor`, `PosFromByte`, and `SplitRunes`.
+A `Pos` belongs to the text snapshot whose coordinates it describes.
 
-From:
+## Build and read
 
-### Ropes: an Alternative to Strings
+`FromString` requires valid UTF-8. For input validation and incremental
+construction, use a builder:
 
-1995, by
+```go
+builder := cords.NewBuilder()
+for _, part := range []string{"Hello", " ", "world"} {
+    if err := builder.AppendString(part); err != nil {
+        panic(err)
+    }
+}
+text := builder.Cord()
+fmt.Println(text.String()) // Hello world
+```
 
-hans-j. boehm, russ atkinson and michael plass
+The snippet uses the imports from the first example. `AppendBytes` also validates
+UTF-8; each append must contain complete runes. `Cord()` seals the builder,
+repeated calls return the same value, and `Reset()` starts another build.
 
-Xerox PARC, 3333 Coyote Hill Rd., Palo Alto, CA 94304, U.S.A. (email:boehm@parc.xerox.com)
+`String()` materializes all text. Prefer `Reader()` for streaming,
+`Report(start,length)` for a Go string containing a selected range, or `Substr`
+for another cord. `RangeChunk` and `RangeTextSegment` expose fragment iteration
+without flattening the document.
 
-## Other / similar Solutions
+## Package guides
 
-   * Raph Levien implemented a “Ropes” data type for his Xi editor in Rust:
-     [Blog entry on Raph's blog](https://raphlinus.github.io/xi/2020/06/27/xi-retrospective.html)
+| Package | Use it for |
+| --- | --- |
+| [cords](README.md) | Plain persistent text and editing |
+| [styled](styled/README.md) | Style ranges, bidi analysis, shaping intervals, and line extraction |
+| [styled/inline](styled/inline/README.md) | Simple HTML inline-style import, including parsed DOM nodes |
+| [styled/formatter](styled/formatter/README.md) | Fixed-width paragraph formatting and output drivers |
+| [metrics](metrics/README.md) | Finding paragraph spans or the next separator |
+| [textfile](textfile/README.md) | Loading UTF-8 files into cords |
+| [cordext](cordext/README.md) | Cords with application-defined aggregate summaries |
+| [chunk](chunk/README.md) | Small UTF-8 fragments and local boundary/newline bitmaps |
+| [btree](btree/README.md) | Generic summarized sequences and dimension-based lookup |
 
-   * Oracle Labs created ropes as strings for Oracle's Ruby variant, TruffleRuby:
-     [Specializing Ropes for Ruby](https://chrisseaton.com/truffleruby/ropes-manlang.pdf)
+For styled layout, start with the [paragraph and bidi guide](styled/README.md).
+Each package README describes current client APIs and examples; design notes
+live separately in `doc/`.
+
+## Development
+
+Use a Go toolchain compatible with [go.mod](go.mod). This checkout's local
+`replace` directives select sibling development dependencies; configure those
+paths for your environment before building. Run `go test ./...` from the module
+root. The project is distributed under the [BSD 3-Clause License](LICENSE).

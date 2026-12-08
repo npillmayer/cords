@@ -30,11 +30,11 @@ type textFile struct {
 
 // Load reads a UTF-8 text file and materializes it as a cord.
 //
-// This migration step intentionally uses a synchronous, correctness-first load
-// path on top of the chunk/sum-tree cord implementation.
+// Loading is synchronous: a successful return contains the complete file.
 //
-// `initialPos` and `wg` are currently accepted for API compatibility and are
-// ignored in this synchronous implementation.
+// initialPos is accepted for API compatibility and ignored. If wg is non-nil,
+// Load adds one on entry and calls Done before returning; it does not start an
+// asynchronous load for the caller.
 //
 // `fragSize` controls the read buffer size used during loading. If it is out of
 // range, a default based on file size is chosen.

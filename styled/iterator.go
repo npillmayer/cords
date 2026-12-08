@@ -27,7 +27,7 @@ func (bsc StyleChange) String() string {
 // styled text.
 //
 // This may be thought of as a “push”-interface to access style runs for a text.
-// For a “pull”-interface please refer to interface `itemized.Iterator`.
+// For a pull interface, use [Text.StyleRanges].
 func (t Text) EachStyleRun(fn func(content string, sty Style, pos uint64) error) error {
 	if fn == nil {
 		return ErrIllegalArguments
