@@ -24,12 +24,14 @@ import (
 // text. It is provided when creating a paragraph and held solely for a client's
 // bookkeeping purposes. The functions of this package do not in any way depend on it.
 type Paragraph struct {
-	text     *Text                // a Paragraph is a styled text
-	Offset   uint64               // the paragraph's start position in terms of positions of the embedding text.
-	cutoff   uint64               // cut off text due to line wrapping
-	eBidiDir bidi.Direction       // embedding bidi text direction
-	levels   *bidi.ResolvedLevels // legacy, mutable single-scope levels
-	analysis *bidi.Analysis       // independent scopes in original paragraph coordinates
+	text     *Text                    // a Paragraph is a styled text
+	original Text                     // complete paragraph, retained for independent line extraction
+	Offset   uint64                   // the paragraph's start position in terms of positions of the embedding text.
+	cutoff   uint64                   // cut off text due to line wrapping
+	eBidiDir bidi.Direction           // embedding bidi text direction
+	levels   *bidi.ResolvedLevels     // legacy, mutable single-scope levels
+	analysis *bidi.Analysis           // independent scopes in original paragraph coordinates
+	markup   bidi.OutOfLineBidiMarkup // retained only for the deprecated levels API
 }
 
 // ParagraphFromText creates a styled paragraph from a segment of a styled text.
@@ -49,9 +51,10 @@ type Paragraph struct {
 // paragraph, even when from is nonzero, and do not restart at internal scope
 // boundaries. The callback may be called at scope starts and ends, including
 // zero and the paragraph length. It returns bidi.Markup* constants or zero and
-// must give a stable result for each position: the compatibility analysis may
-// query positions again. Literal isolates end at bidi scope boundaries; callers
-// must supply any continuing external isolates at each new scope boundary.
+// must give a stable result for each position for the paragraph's lifetime:
+// the deprecated BidiLevels method may query it again. Literal isolates end at
+// bidi scope boundaries; callers must supply any continuing external isolates
+// at each new scope boundary.
 //
 // A paragraph remembers the `from` parameter in member `Offset`.
 func ParagraphFromText(text *Text, from, to uint64, embBidi bidi.Direction,
@@ -79,18 +82,31 @@ func ParagraphFromText(text *Text, from, to uint64, embBidi bidi.Direction,
 		return nil, err
 	}
 	para.analysis = analysis
-	// Retain the old representation until WrapAt migrates.
-	// It must not be used as a substitute for the independently resolved scopes.
-	para.levels = bidi.ResolveParagraph(para.text.Raw().Reader(), m, bidi.DefaultDirection(embBidi), bidi.IgnoreParagraphSeparators(true))
+	para.original = *para.text
+	para.markup = m
 	return para, nil
 }
 
-// Style styles a run of text of a styled paragraph, given the start and end position.
+// Style styles a run using byte offsets in the current remaining paragraph.
+// It also updates the retained original styles used by subsequent Line calls;
+// previously extracted lines keep their own style snapshots.
 func (text *Paragraph) Style(style Style, from, to uint64) (*Paragraph, error) {
+	if text == nil || text.text == nil {
+		return nil, ErrIllegalArguments
+	}
 	t, err := text.text.Style(style, from, to)
 	if err != nil {
 		return nil, err
 	}
+	original := t
+	if text.cutoff > 0 {
+		// Style uses remaining-text coordinates and clamps the end to its length.
+		original, err = text.original.Style(style, text.cutoff+from, text.cutoff+min(to, text.Raw().Len()))
+		if err != nil {
+			return nil, err
+		}
+	}
+	text.original = original
 	text.text = &t
 	return text, nil
 }
@@ -107,8 +123,9 @@ func (text *Paragraph) Raw() cordext.CordEx[btree.NO_EXT] {
 // internal scope boundaries and are not rebased by WrapAt.
 //
 // Style changes and legacy level operations do not change this analysis.
-// Analysis does not retain source text; keep the original Raw() cord if it is
-// needed after consuming the paragraph with WrapAt. Extracted line levels are
+// Paragraph retains its original text for Line, including after WrapAt. If using
+// the analysis directly, keep the original Raw() cord for source slicing, since
+// Raw() exposes only remaining text after wrapping. Extracted line levels are
 // independent and may be modified. Treat the returned analysis as read-only.
 // A nil or zero-value Paragraph has no analysis and returns nil.
 func (para *Paragraph) BidiAnalysis() *bidi.Analysis {
@@ -121,9 +138,21 @@ func (para *Paragraph) BidiAnalysis() *bidi.Analysis {
 // BidiLevels returns the legacy mutable levels for the remaining paragraph.
 // This representation treats internal paragraph separators as whitespace;
 // it does not represent independently resolved scopes. WrapAt consumes it.
+// It is resolved lazily from the original text on first access, then cached.
 //
 // Deprecated: use BidiAnalysis for scope-aware analysis and line extraction.
 func (text *Paragraph) BidiLevels() *bidi.ResolvedLevels {
+	if text == nil || text.analysis == nil {
+		return nil
+	}
+	if text.levels == nil {
+		text.levels = bidi.ResolveParagraph(text.original.Raw().Reader(), text.markup,
+			bidi.DefaultDirection(text.eBidiDir), bidi.IgnoreParagraphSeparators(true))
+		if text.cutoff > 0 {
+			_, text.levels = text.levels.Split(text.cutoff, true)
+		}
+		text.markup = nil
+	}
 	return text.levels
 }
 
@@ -144,50 +173,33 @@ func (text *Paragraph) Reader() io.Reader {
 	return text.text.Raw().Reader()
 }
 
-// WrapAt splits off a front segment (usually a “line”) from a paragraph.
-// The returned text is the front segment, and the paragraph is updated to
-// contain the remaining text.
-//
-// Style runs and Bidi levels are handled correctly in the returned text, as
-// well as for the remaining text in the paragraph.
+// WrapAt consumes the next line, ending at original-paragraph byte offset pos.
+// It uses Line to validate boundaries, apply L1, and return a line-local ordering.
+// The remaining text and styles change only on success. Requests crossing bidi
+// scope boundaries fail; callers must select mandatory breaks themselves.
+// Line remains available for independent extraction of previously consumed text.
 func (para *Paragraph) WrapAt(pos uint64) (*Text, *bidi.Ordering, error) {
-	if para == nil || para.text == nil {
+	if para == nil || para.text == nil || para.analysis == nil {
 		return nil, nil, ErrIllegalArguments
 	}
 	if pos < para.cutoff {
 		return nil, nil, ErrIndexOutOfBounds
 	}
-	pos -= para.cutoff
-	if pos >= para.Raw().Len() {
-		tracer().Infof("Paragraph.WrapAt(EOT)")
-	}
-	tracer().Infof("  Levels = %v", para.BidiLevels())
-	line, p, err := para.text.Raw().Split(pos)
+	line, ordering, err := para.Line(para.cutoff, pos)
 	if err != nil {
 		return nil, nil, err
 	}
-	para.text.text = p
-	text := &Text{
-		text: line,
-	}
-	p_runs := pipeFor(para.text.runs)
-	switch p_runs.err {
-	case nil:
-		lineRuns, paraRuns, splitErr := para.text.runs.SplitAt(pos)
-		if splitErr != nil {
-			return nil, nil, splitErr
+	var rest Text
+	if pos < para.analysis.Len() {
+		rest, err = para.original.Section(pos, para.analysis.Len())
+		if err != nil {
+			return nil, nil, err
 		}
-		text.runs = lineRuns
-		para.text.runs = paraRuns
-	case ErrVoidRuns:
-		// Unstyled paragraph: keep both sides unstyled.
-	default:
-		return nil, nil, p_runs.err
 	}
-	var lineLev *bidi.ResolvedLevels
-	lineLev, para.levels = para.levels.Split(pos, true)
-	tracer().Infof("para.levels = %v", para.levels)
-	lineRuns := lineLev.Reorder()
-	para.cutoff += text.Raw().Len()
-	return text, lineRuns, nil
+	if para.levels != nil {
+		_, para.levels = para.levels.Split(pos-para.cutoff, true)
+	}
+	para.text = &rest
+	para.cutoff = pos
+	return line, ordering, nil
 }

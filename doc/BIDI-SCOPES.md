@@ -47,10 +47,10 @@ one LTR range covering all 24 bytes through the pre-migration styled iterator.
 
 The gaps contain isolate controls and must not become shaping text.
 
-`WrapAt` consumes text and mutable levels, rebasing the remaining levels. The
+Before PR 3, `WrapAt` consumed text and mutable levels, rebasing the remaining levels. The
 formatter expects its returned ordering to use line-local offsets. This differs
 from `Analysis.Line`, whose positions stay relative to the original paragraph.
-The existing wrapping path also does not apply UAX#9 L1 resets.
+That wrapping path did not apply UAX#9 L1 resets.
 
 The formatter's `firstFit` uses fragment widths but ignores mandatory-break
 penalties. A probe with `A\n\nB` at width 80 selected one wrapped line containing
@@ -109,8 +109,8 @@ its earlier snapshot. The existing public `int` position/length fields and
 
 Separator information remains in `BidiAnalysis().Separators()` and is unchanged
 by style iteration. Nil, zero-value, consumed, and shaping-text-free paragraphs
-yield no intervals. Legacy levels are now used only by `BidiLevels` and `WrapAt`;
-their temporary extra resolution remains until the line API migration.
+yield no intervals. After PR 2, legacy levels were used only by `BidiLevels` and
+`WrapAt`; PR 3 removes that dependency from wrapping.
 
 ### PR 3: Independent line extraction
 
@@ -120,6 +120,56 @@ line before changing paragraph state. Apply L1 to eligible intervals identified
 from original character classes before reordering, including the final line.
 Resolve the original-paragraph versus line-local coordinate conversion explicitly.
 The original analysis should support repeated layout attempts without reanalysis.
+
+Implemented in PR 3:
+
+```go
+line, ordering, err := paragraph.Line(from, to)
+```
+
+Inputs are original-paragraph byte offsets, excluding `Paragraph.Offset`.
+Both the returned styled text and the ordering use line-local offsets. To map
+an ordering segment back to analysis coordinates, add `from`; add `Offset` as
+well for enclosing-text coordinates. This deliberate translation differs from
+calling `BidiAnalysis().Line` directly, which preserves original offsets.
+
+Each call validates through `Analysis.Line`, copies out persistent text/style
+sections, identifies L1 intervals from original bidi classes, applies L1, rebases
+the working levels, and reorders them. L1 resets whitespace and isolate-control
+sequences at line end or before class S/B separators, including internal tabs.
+Final lines receive the same treatment as soft-wrapped lines. Line extraction
+does not choose legal grapheme or line-breaking opportunities for the client.
+
+The paragraph retains its complete original Text over persistent trees, so
+extraction can be repeated or performed out of order even after `WrapAt` has
+consumed text. This retains the source trees for the paragraph's lifetime.
+Styling still uses remaining-text coordinates and updates the retained original
+styles as well; previously extracted lines remain independent snapshots.
+
+`WrapAt(pos)` delegates to `Line(cutoff, pos)` and prepares the remaining section
+before committing state. Invalid bounds, UTF-8/CRLF interiors, and scope crossings
+leave text, styles, cutoff, and legacy levels unchanged. Scope crossings propagate
+`*bidi.ScopeBoundaryError`. Empty intervals and separator-only lines are valid;
+separators stay in the returned Text but do not become visual text. A trailing
+separator does not create an additional line automatically.
+
+Construction now performs only `Analyze`. The deprecated `BidiLevels` method
+resolves and caches the old flattened representation on first explicit access.
+It uses original markup coordinates and rebases to the current remainder. This
+compatibility path can query markup again later, so its callback must remain
+stable for the paragraph's lifetime. Neither `Line` nor `WrapAt` triggers it.
+
+PR 3 also requires a companion fix in `uax/bidi`: visual flattening must omit
+literal isolate delimiters. Tests revealed that their source bytes previously
+appeared in visual runs even though `LogicalSegments` omitted them. Filtering
+these non-rendering scraps in `extendRuns` preserves their role in resolution
+and reordering while excluding them from run lengths and emitted intervals.
+The companion tests update old control-inclusive run counts and explicitly
+check omission, complete visible-byte coverage, and run lengths after L1.
+
+The formatter's mandatory-break selection remains PR 4 work. Until then, a
+formatter request spanning preserved newlines will fail validation rather than
+silently reorder several scopes as one line.
 
 ### PR 4: Formatter integration
 
@@ -142,7 +192,7 @@ extra layout line; bidi analysis does not make that decision.
   coordinates. After `WrapAt`, analysis positions still refer to the original
   paragraph even though `Raw()` contains only the remaining text.
 - Callbacks return `bidi.Markup*` constants or zero. They must be stable for
-  repeated queries and handle scope starts and ends, including position zero
+  repeated queries throughout the paragraph's lifetime and handle scope starts and ends, including position zero
   and the paragraph length. Markup consumes no source bytes.
 - Literal isolates terminate at scope boundaries. The markup owner must supply
   any required external closing/reopening markup when a CSS isolate continues
@@ -152,9 +202,10 @@ extra layout line; bidi analysis does not make that decision.
   applies equally to empty scopes.
 - Paragraph construction takes its own Text value over persistent trees. Source
   reassignment does not alter the paragraph, and wrapping does not consume the
-  caller's Text. Style changes do not invalidate analysis. Clients retaining an
-  analysis after consuming a paragraph must also retain the original source cord
-  if they need its text. Treat the returned analysis as read-only.
+  caller's Text. Style changes do not invalidate analysis. PR 3 retains the full
+  source for `Paragraph.Line`; `Raw()` still exposes only the remainder. Clients
+  using analysis directly for source slicing should retain the original cord.
+  Treat the returned analysis as read-only.
 
 ## Scope and Follow-up Validation
 
@@ -181,5 +232,8 @@ external isolates, styles crossing directional boundaries, numbers in RTL text,
 control-only styles, separator gaps, empty input, equal-direction isolate
 boundaries, nonzero paragraph offsets, reusable/nested/early-stopped iteration,
 retained readers, snapshots across styling and wrapping, and remaining-text
-coordinates after scope boundaries. Line-layout and formatter behavior belong
-to the subsequent PRs.
+coordinates after scope boundaries. PR 3 covers independent and repeated line
+extraction, styles and coordinates after consuming text, empty/separator-only
+lines, L1 for nested isolates, trailing whitespace and internal tabs, atomic
+failure, and lazy legacy resolution. Formatter mandatory-break behavior remains
+PR 4 work.
