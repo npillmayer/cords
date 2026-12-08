@@ -109,8 +109,8 @@ func Output(para *styled.Paragraph, out io.Writer, config *Config, format Format
 					from := styleRun.Position
 					to := from + styleRun.Length
 					tracer().Debugf("%v: %d…%d = \"%s\"", styleRun.Style, from, to, text)
-					// An unmatched isolate can still be included in a visual
-					// segment by bidi; never hand its control bytes to a device.
+					// Defend against controls exposed by older bidi revisions;
+					// never hand their bytes to a device as ordinary text.
 					s := withoutIsolateControls(string(text))
 					if s == "" {
 						continue

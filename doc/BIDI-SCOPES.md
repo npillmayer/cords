@@ -202,9 +202,11 @@ Implemented in PR 4:
   intervals are clipped to the line-local content endpoint. Terminator bytes
   never reach `Format.StyledText`; `Format.Newline` is called once per line.
 - Isolate controls have zero measured width and are excluded from emitted text.
-  The latter is a defensive safeguard: the current sibling bidi implementation
-  can still include an unmatched isolate opener in a visual segment when the
-  isolate ends at a scope boundary. This PR does not change `uax`.
+  PR 4 added a defensive safeguard for unmatched isolate openers exposed by the
+  sibling bidi implementation at scope boundaries. A subsequent `uax/bidi` fix
+  now closes unclosed LRI/RLI isolates with zero-length internal markers,
+  preserving nesting and omitting controls from logical and visual segments.
+  The formatter filter remains as defense for older dependency revisions.
 - Exact fits stay on their line. Unbreakable fragments wider than the target
   remain intact rather than generating duplicate or phantom lines. Whitespace
   is preserved, not collapsed or trimmed. Nonpositive line widths and nil or
