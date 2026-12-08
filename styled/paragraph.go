@@ -79,7 +79,7 @@ func ParagraphFromText(text *Text, from, to uint64, embBidi bidi.Direction,
 		return nil, err
 	}
 	para.analysis = analysis
-	// Retain the old representation until BidiStyleRanges and WrapAt migrate.
+	// Retain the old representation until WrapAt migrates.
 	// It must not be used as a substitute for the independently resolved scopes.
 	para.levels = bidi.ResolveParagraph(para.text.Raw().Reader(), m, bidi.DefaultDirection(embBidi), bidi.IgnoreParagraphSeparators(true))
 	return para, nil

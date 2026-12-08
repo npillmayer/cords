@@ -1,7 +1,6 @@
 package styled
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"iter"
@@ -71,6 +70,7 @@ var voidIter = func(yield func(StyleChange, io.Reader) bool) {}
 
 // StyleRanges is an iterator over the style runs of a styled text.
 // It returns [StyleChange]s and [io.Reader]s for each run.
+// Each traversal has independent state and readers and may stop early.
 func (t Text) StyleRanges() iter.Seq2[StyleChange, io.Reader] {
 	if t.IsVoid() {
 		return voidIter
@@ -81,8 +81,8 @@ func (t Text) StyleRanges() iter.Seq2[StyleChange, io.Reader] {
 			yield(rnge, t.text.Reader())
 		}
 	}
-	var offset uint64
 	return func(yield func(StyleChange, io.Reader) bool) {
+		var offset uint64
 		t.runs.tree.ForEachItem(func(run Run) bool {
 			rnge := StyleChange{
 				Style:    run.style,
@@ -121,7 +121,7 @@ func (para *Paragraph) StyleRanges() iter.Seq2[StyleChange, io.Reader] {
 	return para.text.StyleRanges()
 }
 
-// BidiStyleChange signals either a style change or a bidi level change.
+// BidiStyleChange describes a logical interval of one style and resolved direction.
 type BidiStyleChange struct {
 	Style    Style
 	Position int // text position in bytes
@@ -145,106 +145,65 @@ func bidiDirString(d gobidi.Direction) string {
 	}
 }
 
-// BidiStyleRanges is an iterator over the style runs of a styled text.
-// It intersects the style runs with bidi levels (if present). The iterator
-// therefore delivers a new style-run at every boundary of either a style or
-// a bidi level.
+// BidiStyleRanges intersects style runs with BidiAnalysis logical segments,
+// including nested isolates, for shaping in source order. It omits separators
+// and isolate controls, so returned intervals may have gaps. Separator metadata
+// remains available through BidiAnalysis().Separators(). Isolate boundaries are
+// preserved even when adjacent intervals have equal styles and directions.
 //
-// It returns [BidiStyleChange]s and [io.Reader]s for each run.
+// Positions are byte offsets in the current remaining paragraph, as in Raw().
+// After WrapAt, add the consumed byte count to map them to BidiAnalysis offsets;
+// additionally add Offset to obtain enclosing-text positions.
+//
+// The iterator captures the current text, styles, and consumed byte count when
+// called. Each traversal is independent, may stop early, and yields fresh bounded
+// readers. Later styling or wrapping does not change this snapshot. Nil or
+// uninitialized paragraphs and paragraphs without shaping text yield no ranges.
 func (para *Paragraph) BidiStyleRanges() iter.Seq2[BidiStyleChange, io.Reader] {
-	// This is actually a farily complicated logic. We first load the bidi levels,
-	// as there will usually be less of them than style runs.
-	levels := []bidi.Level{}
-	if para.levels == nil {
-		levels = append(levels, bidi.Level{From: 0, To: math.MaxInt, BidiClass: gobidi.L})
-	} else {
-		for _, scrap := range para.levels.Range() {
-			tracer().Debugf("level %v", scrap)
-			if scrap.To-scrap.From > 0 {
-				levels = append(levels, scrap)
-			}
-		}
+	if para == nil || para.text == nil || para.analysis == nil {
+		return func(func(BidiStyleChange, io.Reader) bool) {}
 	}
-	tracer().Debugf("levels = %v", levels)
-	levelinx := 0
-	level := &levels[levelinx]
-	//
-	// Now iterate over the style runs. When a style run is present, we will compare
-	// iterate over bidi levels until we reach the end of the style run, emitting
-	// runs while doing so.
+	text, analysis, cutoff := *para.text, para.analysis, para.cutoff
 	return func(yield func(BidiStyleChange, io.Reader) bool) {
-		for run, reader := range para.text.StyleRanges() {
-			assert(reader != nil, "styles: text of style run is nil")
-			assert(run.Position+run.Length <= math.MaxInt, "paragraph length overflow")
-			runStart := int(run.Position)             // cast safe within a paragraph
-			runStop := int(run.Position + run.Length) // cast safe within a paragraph
-			//tracer().Debugf("# level = %v, run = %v", level, run)
-			var runBytes []byte = nil
-			for level.From < runStop {
-				nextBndry := min(runStop, level.To)
-				styleChange := BidiStyleChange{
-					Style:    run.Style,
-					Position: level.From,
-					Length:   nextBndry - level.From,
-					BidiDir:  bidiDirFromClass(level.BidiClass),
-				}
-				// The iterator contract requires us to yield an io.Reader for the text
-				// of the run. We reaceived a reader for the style run from the cord-API.
-				// However, if the current bidi-level exceeds the style run, we will need
-				// to yield a substring reader.
-				var r io.Reader
-				if nextBndry == runStop && run.Position == uint64(level.From) {
-					r = reader // the bidi level fits into the style run => whole reader
-				} else { // otherwise construct a substring reader
-					//var err error
-					from := level.From - runStart
-					to := nextBndry - runStart
-					r, runBytes = ensureSubstrReader(runBytes, reader, from, to)
-					//tracer().Debugf("runBytes = %v, from=%d, to=%d", runBytes, from, to)
-				}
-				tracer().Debugf("iterator shipout style change %v", styleChange)
-				if !doYield(styleChange, r, yield) { // yield a run (if not of length 0)
-					return
-				}
-				level.From = nextBndry     // advance level position
-				if nextBndry == level.To { // if at end of bidi level...
-					levelinx++ // ...advance to next bidi level, if any
-					if levelinx < len(levels) {
-						level = &levels[levelinx]
+		if text.IsVoid() {
+			return
+		}
+		next, stop := iter.Pull(analysis.LogicalSegments())
+		defer stop()
+		segment, ok := next()
+		// Both streams are ordered. Retain a segment across style boundaries and
+		// advance past gaps without treating their bytes as shaping text.
+		for run, _ := range text.StyleRanges() {
+			runFrom := cutoff + run.Position
+			runTo := runFrom + run.Length
+			for ok && segment.To <= runFrom {
+				segment, ok = next()
+			}
+			for ok && segment.From < runTo {
+				from := max(runFrom, segment.From) - cutoff
+				to := min(runTo, segment.To) - cutoff
+				if from < to {
+					assert(to <= math.MaxInt, "paragraph length overflow")
+					dir := gobidi.LeftToRight
+					if segment.Dir == bidi.RightToLeft {
+						dir = gobidi.RightToLeft
+					}
+					change := BidiStyleChange{
+						Style: run.Style, Position: int(from), Length: int(to - from), BidiDir: dir,
+					}
+					if !yield(change, text.Raw().BoundedReader(from, to)) {
+						return
 					}
 				}
+				if segment.To >= runTo {
+					break
+				}
+				segment, ok = next()
+			}
+			if !ok {
+				return
 			}
 		}
-	}
-}
-
-func doYield(b BidiStyleChange, reader io.Reader, yield func(BidiStyleChange, io.Reader) bool) bool {
-	// In theory there should be neither 0-length runs of styles or bidi levels.
-	assert(b.Length > 0, "styles: 0-length bidi style run")
-	assert(reader != nil, "styles: nil reader for bidi style run")
-	return yield(b, reader)
-}
-
-func ensureSubstrReader(rngBytes []byte, reader io.Reader, from, to int) (io.Reader, []byte) {
-	if rngBytes == nil {
-		b, err := io.ReadAll(reader)
-		// We ensured the reader is not nil. If there is an error, this hints
-		// to a problem with the style iterator.
-		assert(err == nil, "styles: failed to read text for style run")
-		rngBytes = b
-	}
-	r := bytes.NewReader(rngBytes[from:to])
-	return r, rngBytes
-}
-
-func bidiDirFromClass(bc gobidi.Class) gobidi.Direction {
-	switch bc {
-	case gobidi.L:
-		return gobidi.LeftToRight
-	case gobidi.R:
-		return gobidi.RightToLeft
-	default:
-		return gobidi.LeftToRight
 	}
 }
 

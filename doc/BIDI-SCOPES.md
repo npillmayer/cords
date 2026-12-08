@@ -32,9 +32,9 @@ Before this migration, `ParagraphFromText` called `ResolveParagraph` with
 `IgnoreParagraphSeparators(true)`. This treats separators as whitespace and
 permits bidi context to continue across them. `Analyze` rejects that option.
 
-`BidiStyleRanges` reads `ResolvedLevels.Range()`, a shallow view of the outer
+Before PR 2, `BidiStyleRanges` read `ResolvedLevels.Range()`, a shallow view of the outer
 level structure. A probe using `a\u2067אב\u2066cd\u2069גד\u2069z` produced
-one LTR range covering all 24 bytes through the current styled iterator.
+one LTR range covering all 24 bytes through the pre-migration styled iterator.
 `Analyze.LogicalSegments()` instead produced:
 
 | Bytes | Direction |
@@ -85,6 +85,32 @@ nonempty intersections and obtain text with bounded readers. Do not assume bidi
 segments cover every source byte. Keep iteration state inside each traversal so
 reuse, early exit, and independent iteration work correctly. Preserve separator
 metadata separately for the line breaker.
+
+Implemented in PR 2: `BidiStyleRanges` now streams the intersection using a
+pull iterator over logical segments and a forward traversal of style runs.
+Neither stream is materialized into a slice, and bounded cord readers replace
+the previous whole-style-run copies. Direction comes directly from each resolved
+segment, including LTR number runs inside RTL scopes. Equal-direction isolate
+boundaries remain separate; empty intersections are never emitted.
+
+The iterator captures a snapshot of the current text, styles, and consumed byte
+count when requested. Repeated, nested, and early-stopped traversals have their
+own state and fresh readers. Returned readers can also be consumed after
+iteration. `Text.StyleRanges` now keeps its offset inside the traversal closure,
+fixing reuse of that iterator as well.
+
+For compatibility, `BidiStyleChange.Position` stays relative to the remaining
+paragraph after `WrapAt`, matching `Raw()`. Intersection is computed in original
+analysis coordinates and then translated by the consumed byte count. Add that
+count to map a returned position to `BidiAnalysis`, and add `Offset` as well for
+the enclosing source text. An iterator obtained before wrapping or styling keeps
+its earlier snapshot. The existing public `int` position/length fields and
+`golang.org/x/text/unicode/bidi.Direction` type are preserved.
+
+Separator information remains in `BidiAnalysis().Separators()` and is unchanged
+by style iteration. Nil, zero-value, consumed, and shaping-text-free paragraphs
+yield no intervals. Legacy levels are now used only by `BidiLevels` and `WrapAt`;
+their temporary extra resolution remains until the line API migration.
 
 ### PR 3: Independent line extraction
 
@@ -150,5 +176,10 @@ resets, repeated iterator traversal, and failed line extraction without mutation
 PR 1 covers analysis construction, its coordinate/markup contracts, rejection
 of invalid section boundaries, and independence from legacy operations. Cord
 constructors already reject malformed UTF-8; the sibling `uax/bidi` tests cover
-analysis failures for malformed input and reader errors. Iterator, line-layout,
-and formatter behavior belong to the subsequent PRs.
+analysis failures for malformed input and reader errors. PR 2 covers nested and
+external isolates, styles crossing directional boundaries, numbers in RTL text,
+control-only styles, separator gaps, empty input, equal-direction isolate
+boundaries, nonzero paragraph offsets, reusable/nested/early-stopped iteration,
+retained readers, snapshots across styling and wrapping, and remaining-text
+coordinates after scope boundaries. Line-layout and formatter behavior belong
+to the subsequent PRs.
